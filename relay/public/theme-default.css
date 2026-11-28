@@ -1,0 +1,138 @@
+/* ============================================================
+   Operations · temas «Default White» y «Default Black»
+   ------------------------------------------------------------
+   Los mismos dos temas por defecto del portal de Departify
+   (apps/portal/src/styles/theme-default-white.css y
+   theme-default-black.css), traducidos a los tokens de Operations.
+   Se activan con <html data-theme-preference="default-white|default-black">,
+   encima de theme-light.css / theme-dark.css, que siguen siendo la base.
+   Embebido en el portal, la preferencia llega del propio portal; fuera de
+   él son los dos temas de Operations.
+   ============================================================ */
+
+:root[data-theme-preference="default-white"] {
+  color-scheme: light;
+  --background: #e6ecf2;
+  --background-elevated: #ffffff;
+  --surface: rgba(255, 255, 255, 0.45);
+  --surface-raised: #ffffff;
+  --surface-soft: rgba(255, 255, 255, 0.55);
+  --surface-muted: rgba(28, 35, 51, 0.04);
+  --surface-glass: rgba(255, 255, 255, 0.5);
+  --surface-glass-elevated: rgba(255, 255, 255, 0.7);
+  --surface-floating: rgba(255, 255, 255, 0.94);
+  --glass-border: rgba(255, 255, 255, 0.42);
+  --glass-highlight: rgba(255, 255, 255, 0.9);
+  --backdrop: blur(28px) saturate(180%);
+
+  --foreground: #1c2333;
+  --muted: #535d72;
+  --muted-strong: #323b4f;
+  --muted-foreground: #323b4f;
+  --border: rgba(28, 35, 51, 0.08);
+  --border-strong: rgba(28, 35, 51, 0.14);
+
+  --accent: #3350d4;
+  --accent-strong: #2b44b8;
+  --accent-soft: rgba(63, 94, 232, 0.1);
+  --accent-halo: rgba(63, 94, 232, 0.28);
+  --accent-ink: #3350d4;
+  --accent-contrast: #ffffff;
+  --accent-foreground: #ffffff;
+
+  --success: #17663a;
+  --warning: #a86400;
+  --danger: #a8261b;
+  --color-info: #3350d4;
+  --color-violet: #6a54d8;
+  --color-cyan: #0b7f74;
+  --color-emerald: #17803d;
+  --color-amber: #a86400;
+  --color-rose: #c42d6a;
+
+  --font-display: "Geist", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --shadow-soft: 0 1px 2px rgba(28, 35, 51, 0.04), 0 16px 36px -18px rgba(40, 55, 90, 0.18);
+  --shadow-elevated: 0 30px 70px -24px rgba(40, 55, 90, 0.3), 0 2px 6px rgba(28, 35, 51, 0.05);
+  --shadow-glow: 0 0 0 1px rgba(63, 94, 232, 0.35), 0 8px 32px -8px rgba(63, 94, 232, 0.25);
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 22px;
+  accent-color: #3f5ee8;
+}
+
+:root[data-theme-preference="default-white"] body {
+  background:
+    url("themes/default-white-waves.webp") center / cover no-repeat,
+    #e6ecf2;
+  background-attachment: fixed;
+}
+
+:root[data-theme-preference="default-black"] {
+  color-scheme: dark;
+  --background: #0b0c0e;
+  --background-elevated: #1a1c20;
+  --surface: rgba(255, 255, 255, 0.045);
+  --surface-raised: #1a1c20;
+  --surface-soft: #202227;
+  --surface-muted: rgba(255, 255, 255, 0.06);
+  --surface-glass: rgba(20, 22, 26, 0.72);
+  --surface-glass-elevated: rgba(26, 28, 32, 0.88);
+  --surface-floating: rgba(26, 28, 32, 0.96);
+  --glass-border: rgba(255, 255, 255, 0.08);
+  --glass-highlight: rgba(255, 255, 255, 0.06);
+
+  --foreground: #f2f3f5;
+  --muted: #a2a6ad;
+  --muted-strong: #cfd2d7;
+  --muted-foreground: #cfd2d7;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.15);
+
+  --accent: #4fe3da;
+  --accent-strong: #8af0ea;
+  --accent-soft: rgba(79, 227, 218, 0.14);
+  --accent-halo: rgba(79, 227, 218, 0.28);
+  --accent-ink: #7eece6;
+  --accent-contrast: #04201e;
+  --accent-foreground: #04201e;
+
+  --success: #c8ee4a;
+  --warning: #f7b545;
+  --danger: #ff7a6b;
+  --color-info: #8aa4ff;
+  --color-violet: #b9a8ff;
+  --color-cyan: #4fe3da;
+  --color-emerald: #c8ee4a;
+  --color-amber: #f7b545;
+  --color-rose: #ff8fc0;
+
+  --font-display: "Geist", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --shadow-glow: 0 0 0 1px rgba(79, 227, 218, 0.4), 0 8px 32px -8px rgba(79, 227, 218, 0.3);
+  accent-color: #4fe3da;
+}
+
+:root[data-theme-preference="default-black"] body {
+  background:
+    radial-gradient(36rem 30rem at 18% 14%, rgba(160, 190, 40, 0.2), transparent 64%),
+    radial-gradient(40rem 34rem at 42% 62%, rgba(30, 150, 160, 0.2), transparent 64%),
+    radial-gradient(38rem 32rem at 96% 70%, rgba(214, 120, 40, 0.2), transparent 64%),
+    radial-gradient(34rem 26rem at 82% 4%, rgba(110, 120, 140, 0.14), transparent 64%),
+    #0b0c0e;
+  background-attachment: fixed;
+}
+
+/* Reglas de theme-light.css con el lima escrito a mano: en Default White
+   toman el azul del tema. */
+:root[data-theme-preference="default-white"] :is(input, select, textarea):focus {
+  border-color: rgba(51, 80, 212, 0.55);
+  box-shadow: 0 0 0 3px rgba(63, 94, 232, 0.18);
+}
+:root[data-theme-preference="default-white"] .chip--accent {
+  border-color: rgba(51, 80, 212, 0.3);
+  background: var(--accent-soft);
+}
+:root[data-theme-preference="default-white"] .navitem--active {
+  border: 1px solid rgba(51, 80, 212, 0.28);
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent), 0 5px 18px rgba(51, 80, 212, 0.08);
+}
