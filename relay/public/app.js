@@ -1,12 +1,14 @@
-/* Relay — frontend local. Sin CDN, sin build, sin red: todo contra el servidor local.
-   Interfaz en español, inglés, rumano y húngaro. */
+/* Operations · Departify — frontend local. Sin CDN, sin build, sin red: todo
+   contra el servidor local. Interfaz en español, inglés, rumano y húngaro. */
+
+import * as Ops from './ops.js';
+import * as Embedded from './embedded.js';
 
 const LANG_STORAGE_KEY = 'relay.lang';
-const accessText = (key, vars) => window.TasksI18n?.t(key, vars) || key;
-let translationPoll = null;
+const THEME_STORAGE_KEY = 'relay.theme';
 
 /**
- * Ruta en la que vive Relay dentro de este origen.
+ * Ruta en la que vive Operations dentro de este origen.
  *
  * Vacía cuando se sirve en la raíz (`/`), y algo como `/relay` cuando se
  * monta en un subdirectorio: entonces la API cuelga de `/relay/api` y los
@@ -19,19 +21,38 @@ const API_BASE = (() => {
 })();
 
 /**
- * Relay puede abrirse dentro del Portal (Operaciones). En ese caso el Portal
- * ya tiene sesión y la entrega por postMessage; Relay no pinta su propio
- * login ni su barra de acceso. El marcador es `?embedded=1`.
+ * Modo embebido: Relay dentro del Portal de Departify (`?embedded=1`).
+ *
+ * El Portal es dueño de la sesión, de la empresa activa, del idioma y del tema.
+ * Aquí Relay solo los recibe por postMessage (ver embedded.js). Fuera del
+ * Portal (standalone) nada de esto se activa y todo funciona como siempre.
  */
-const EMBEDDED = window.RelayEmbedded?.isEmbedded(location.search) ?? false;
-let embeddedOrganizationId = null;
-const embeddedBridge = { stop: null };
+const EMBEDDED = Embedded.isEmbeddedRequest(window.location.search, window.parent !== window);
+const PORTAL_ORIGINS = Embedded.allowedPortalOrigins({
+  hostname: window.location.hostname,
+  extra: [window.RELAY_PORTAL_ORIGIN, new URLSearchParams(window.location.search).get('portalOrigin')].filter(Boolean),
+});
+let embeddedBridge = null;
+if (EMBEDDED) {
+  document.documentElement.dataset.embedded = '1';
+  embeddedBridge = Embedded.createEmbeddedBridge({
+    win: window,
+    parent: window.parent,
+    origins: PORTAL_ORIGINS,
+    onTheme: (theme, preference) => applyTheme(theme, preference),
+    onOrganizationChange: () => {
+      // Otra empresa: nada de lo cargado le pertenece. Se descarta y se recarga.
+      Object.assign(state, { projects: [], projectKey: null, board: null, issues: [], sprints: [], users: [], activeSprintId: null, search: '' });
+      refreshProjects().catch((error) => flash(error.message));
+    },
+  });
+}
 
 const state = {
   lang: 'es',
   projects: [],
   projectKey: null,
-  view: 'board',
+  view: 'resumen',
   board: null,
   issues: [],
   sprints: [],
@@ -77,26 +98,27 @@ function escapeHtml(value) {
   })[character]);
 }
 
-async function api(path, { method = 'GET', body } = {}) {
+async function api(path, { method = 'GET', body, retried = false } = {}) {
   const init = { method, headers: {} };
-  const token = await getAuthToken();
+  const token = EMBEDDED ? await embeddedBridge.getToken() : await getAuthToken();
   if (token) init.headers.authorization = `Bearer ${token}`;
-  const organizationId = embeddedOrganizationId || window.DepdoitAuth?.context()?.organizationId;
-  if (organizationId) init.headers['x-organization-id'] = organizationId;
+  if (EMBEDDED) {
+    const organizationId = embeddedBridge.organizationId();
+    if (organizationId) init.headers['x-relay-organization'] = organizationId;
+  }
   if (body !== undefined) {
     init.headers['content-type'] = 'application/json';
     init.body = JSON.stringify(body);
   }
-  const res = await fetch(API_BASE + path, init);
+  let res = await fetch(API_BASE + path, init);
+  if (EMBEDDED && res.status === 401 && !retried) {
+    // Token caducado o rechazado: se le pide uno nuevo al Portal, una sola vez.
+    embeddedBridge.invalidate();
+    return api(path, { method, body, retried: true });
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401 && EMBEDDED) {
-      // Dentro del Portal, un 401 significa que la sesión entregada ya no
-      // sirve: se pide otra al host en lugar de recargar en bucle.
-      window.RelayEmbedded?.requestSession(window.parent, window.RelayEmbedded?.parentOrigins()[0]);
-    } else if (res.status === 401 && window.DepdoitAuth) {
-      window.DepdoitAPI.signOut(); location.reload();
-    } else if (res.status === 401 && !path.includes('/api/meta')) askToken();
+    if (res.status === 401 && !path.includes('/api/meta') && !EMBEDDED) askToken();
     const error = new Error(data.error || `Error ${res.status}`);
     error.status = res.status;
     throw error;
@@ -108,7 +130,7 @@ async function api(path, { method = 'GET', body } = {}) {
 
 /**
  * La app de tareas (tasks.departify.app) guarda su sesión de Supabase en
- * `localStorage['depdoit:session']`. Si Relay se sirve en el mismo origen,
+ * `localStorage['depdoit:session']`. Si Operations se sirve en el mismo origen,
  * lee esa misma sesión: mismo login, mismas invitaciones, sin duplicar nada.
  * El formato es idéntico al suyo (access_token, refresh_token, expires_at, user).
  */
@@ -179,7 +201,6 @@ function setRelayToken(value) {
 
 /** Token para la API: primero la sesión compartida, si no, el token propio. */
 async function getAuthToken() {
-  if (window.DepdoitAuth) return window.DepdoitAPI.token();
   const session = readSharedSession();
   if (session) {
     if (!session.expired) return session.access_token;
@@ -190,10 +211,10 @@ async function getAuthToken() {
 }
 
 /**
- * Carga la configuración de Supabase. Si Relay vive en el mismo origen que la
+ * Carga la configuración de Supabase. Si Operations vive en el mismo origen que la
  * app de tareas, reutiliza su `/config.js` en lugar de duplicar claves.
  *
- * Se prueba primero el config de la propia ruta de Relay y después el de la
+ * Se prueba primero el config de la propia ruta de Operations y después el de la
  * raíz del origen (que es el de la app de tareas), para que funcione tanto
  * servido en la raíz como montado en un subdirectorio.
  */
@@ -233,7 +254,7 @@ function askToken() {
       <label>${escapeHtml(t('auth.token'))}</label>
       <input name="token" type="password" autocomplete="off" />
       <div class="actions">
-        <button type="submit" class="btn btn-primary">${escapeHtml(t('action.save'))}</button>
+        <button type="submit" class="btn btn--primary">${escapeHtml(t('action.save'))}</button>
       </div>
     </form>`;
   $('modal-backdrop').hidden = false;
@@ -249,23 +270,6 @@ function askToken() {
     }
   });
   modal.querySelector('input[name=token]')?.focus();
-}
-
-/** Espera a que el servidor termine de traducir la incidencia recién creada. */
-async function awaitTranslations(key, attempts = 25) {
-  for (let index = 0; index < attempts; index++) {
-    await new Promise((resolve) => setTimeout(resolve, 1200));
-    try {
-      const issue = await api(`/api/issues/${encodeURIComponent(key)}`);
-      if (!issue.translationsPending) {
-        await refreshProjectData();
-        return true;
-      }
-    } catch {
-      return false;
-    }
-  }
-  return false;
 }
 
 let flashTimer = null;
@@ -293,23 +297,7 @@ function formatDate(value) {
   if (!value) return '—';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleDateString({es:'es-ES',en:'en-GB',ro:'ro-RO',hu:'hu-HU'}[state.lang], { day: '2-digit', month: 'short', year: 'numeric' });
-}
-
-/** Texto de la incidencia en el idioma de la interfaz, si existe traducción. */
-function localized(issue) {
-  const translation = issue.translations?.[state.lang];
-  if (translation?.summary) {
-    return { text: translation.summary, translated: true };
-  }
-  return { text: issue.summary, translated: false };
-}
-
-/** Muestra el idioma original cuando el texto sigue sin traducir. */
-function originalBadge(issue) {
-  if (issue.translations?.[state.lang]?.summary) return '';
-  if (!issue.sourceLang || issue.sourceLang === state.lang) return '';
-  return `<span class="lang-badge" title="${escapeHtml(t('tr.original'))}">${escapeHtml(langShort(issue.sourceLang))}</span>`;
+  return date.toLocaleDateString('es-ES', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
 /* ── datos ───────────────────────────────────────────────── */
@@ -329,7 +317,10 @@ async function refreshProjects() {
     return;
   }
   if (!state.projectKey || !state.projects.some((project) => project.key === state.projectKey)) {
-    state.projectKey = state.projects[0].key;
+    // Por defecto, el proyecto con más trabajo abierto: es el que tiene sentido
+    // al abrir la consola, no uno vacío.
+    const busiest = [...state.projects].sort((a, b) => (b.openCount ?? 0) - (a.openCount ?? 0))[0];
+    state.projectKey = busiest.key;
   }
   select.value = state.projectKey;
   await refreshProjectData();
@@ -352,15 +343,6 @@ async function refreshProjectData() {
     state.activeSprintId = null;
   }
   render();
-  const pending = issues.some(issue => issue.translationsPending && !issue.translationsFailed);
-  const failed = issues.some(issue => issue.translationsFailed);
-  const notice = $('notice');
-  if (notice) {
-    notice.hidden = !pending && !failed && Boolean(state.meta?.translation.available);
-    notice.textContent = accessText(failed ? 'translationFailed' : pending ? 'translating' : 'translationMissing');
-  }
-  clearTimeout(translationPoll);
-  if (pending) translationPoll = setTimeout(() => refreshProjectData().catch(() => {}), 1600);
 }
 
 function filteredIssues() {
@@ -370,11 +352,10 @@ function filteredIssues() {
     if (state.filters.type && issue.type !== state.filters.type) return false;
     if (state.filters.assignee && issue.assignee?.id !== Number(state.filters.assignee)) return false;
     if (!needle) return true;
-    const { text } = localized(issue);
     return (
       issue.key.toLowerCase().includes(needle) ||
-      text.toLowerCase().includes(needle) ||
-      (issue.translations?.[state.lang]?.description || issue.description || '').toLowerCase().includes(needle)
+      issue.summary.toLowerCase().includes(needle) ||
+      (issue.description || '').toLowerCase().includes(needle)
     );
   });
 }
@@ -385,11 +366,345 @@ function render() {
   renderSidebar();
   const root = $('view-root');
   if (!state.projectKey) return;
-  if (state.view === 'board') renderBoard(root);
+  if (state.view === 'resumen') renderResumen(root);
+  else if (state.view === 'board') renderBoard(root);
   else if (state.view === 'list') renderList(root);
   else if (state.view === 'sprint') renderSprint(root);
   else if (state.view === 'gantt') renderGantt(root);
   else renderBacklog(root);
+}
+
+/* ── operations: resumen ─────────────────────────────────────
+   La vista que se lee de un vistazo en una revisión de operaciones:
+   cifras de cabecera, salud del sprint, señales y el panel de análisis con IA.
+   ─────────────────────────────────────────────────────────── */
+
+const POINTS_BY_TYPE = { epic: 8, story: 5, task: 3, bug: 3 };
+const STATUS_COLOR = {
+  todo: 'var(--ink-3)',
+  in_progress: 'var(--lime)',
+  in_review: 'var(--cyan)',
+  blocked: 'var(--rose)',
+  done: 'var(--green)',
+};
+
+function today() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+/** Adapta una incidencia de Operations al formato que entiende el motor de KPIs. */
+function toOpsIssue(issue) {
+  const created = (issue.createdAt || '').slice(0, 10);
+  const closed = issue.status === 'done';
+  return {
+    key: issue.key,
+    summary: issue.summary,
+    status: issue.status,
+    priority: issue.priority,
+    type: issue.type,
+    points: POINTS_BY_TYPE[issue.type] ?? 3,
+    labels: issue.labels ?? [],
+    assignee: issue.assignee?.id ?? null,
+    assigneeName: issue.assignee?.displayName ?? null,
+    sprint: issue.sprint?.id ?? null,
+    sprintName: issue.sprint?.name ?? null,
+    createdAt: created,
+    startAt: issue.startDate ?? null,
+    dueAt: issue.dueDate ?? null,
+    resolvedAt: closed ? (issue.updatedAt || '').slice(0, 10) : null,
+    ageDays: created ? Ops.daysBetween(created, today()) : 0,
+  };
+}
+
+/** Adapta un sprint de Operations (fechas ISO) al formato del motor de KPIs. */
+function toOpsSprint(sprint) {
+  if (!sprint) return null;
+  const start = (sprint.startDate || '').slice(0, 10);
+  const end = (sprint.endDate || '').slice(0, 10);
+  return {
+    ...sprint,
+    start,
+    end,
+    daysLeft: end ? Ops.daysBetween(today(), end) : 0,
+    totalDays: start && end ? Math.max(1, Ops.daysBetween(start, end) + 1) : 1,
+  };
+}
+
+/** Barras de throughput: abiertas (cian) y cerradas (lima) por día. */
+function sparkBars(series) {
+  const w = 320;
+  const h = 104;
+  const pad = 8;
+  const labelRoom = 14;
+  const max = Math.max(1, ...series.map((d) => Math.max(d.closed, d.opened)));
+  const step = (w - pad * 2) / series.length;
+  const bars = series
+    .map((day, index) => {
+      const x = pad + index * step;
+      const openedH = (day.opened / max) * (h - pad - labelRoom);
+      const closedH = (day.closed / max) * (h - pad - labelRoom);
+      return (
+        `<rect class="spark-bar" x="${x.toFixed(1)}" y="${(h - pad - labelRoom - openedH).toFixed(1)}" width="${(step - 3).toFixed(1)}" height="${openedH.toFixed(1)}" rx="1.5"></rect>` +
+        `<rect class="spark-bar is-lime" x="${x.toFixed(1)}" y="${(h - pad - labelRoom - closedH).toFixed(1)}" width="${(step - 3).toFixed(1)}" height="${closedH.toFixed(1)}" rx="1.5"></rect>`
+      );
+    })
+    .join('');
+  const labels = series
+    .map((day, index) => {
+      if (index % 3 !== 0) return '';
+      const x = pad + index * step;
+      return `<text class="spark-axis" x="${x.toFixed(1)}" y="${h - 2}">${day.date.slice(8)}</text>`;
+    })
+    .join('');
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" role="img" aria-label="Throughput">${bars}${labels}</svg>`;
+}
+
+/** Línea de burndown: ideal (línea discontinua) frente a real (lima). */
+function sparkBurndown(series) {
+  const w = 320;
+  const h = 96;
+  const pad = 8;
+  if (!series.length) return '';
+  const max = Math.max(1, ...series.map((d) => Math.max(d.remaining, d.ideal)));
+  const step = (w - pad * 2) / Math.max(1, series.length - 1);
+  const point = (d, key) => {
+    const x = pad + d.day * step;
+    const y = h - pad - (d[key] / max) * (h - pad * 2);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  };
+  const real = series.map((d) => point(d, 'remaining')).join(' ');
+  const ideal = series.map((d) => point(d, 'ideal')).join(' ');
+  const area = `${pad},${h - pad} ${real} ${(pad + (series.length - 1) * step).toFixed(1)},${h - pad}`;
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" role="img" aria-label="Burndown">
+    <polygon class="spark-area" points="${area}"></polygon>
+    <polyline class="spark-line" points="${ideal}" style="stroke:var(--ink-3);stroke-dasharray:3 3;opacity:.55"></polyline>
+    <polyline class="spark-line" points="${real}"></polyline>
+  </svg>`;
+}
+
+function kpiCard({ label, value, foot, tone = '', footTone = '' }) {
+  return `<div class="kpi ${tone}">
+    <span class="kpi-label">${escapeHtml(label)}</span>
+    <span class="kpi-value">${escapeHtml(String(value))}</span>
+    ${foot ? `<span class="kpi-foot ${footTone}">${escapeHtml(foot)}</span>` : ''}
+  </div>`;
+}
+
+function renderResumen(root) {
+  const day = today();
+  const issues = state.issues.map(toOpsIssue);
+  const sprint = toOpsSprint(
+    state.board?.activeSprint || state.sprints.find((item) => item.state === 'active') || state.sprints[0]
+  );
+  const summary = Ops.computeSummary(issues, { today: day, sprint });
+  const signals = Ops.operationSignals(issues, { today: day, sprint });
+  const aging = Ops.agingBuckets(issues, day);
+  const load = Ops.loadByPerson(
+    issues,
+    state.users.map((user) => ({ id: user.id, name: user.displayName, capacity: 8 })),
+    sprint?.id
+  );
+  const throughput = Ops.throughputSeries(issues, day, 14);
+  const burn = Ops.burndown(sprint, issues, day);
+  const risk = summary.risk;
+  const verdictLabel = {
+    healthy: t('ops.verdict.healthy'),
+    watch: t('ops.verdict.watch'),
+    elevated: t('ops.verdict.elevated'),
+    critical: t('ops.verdict.critical'),
+  }[risk.level];
+
+  const statusBars = Object.entries(Ops.statusCounts(issues))
+    .filter(([, count]) => count > 0)
+    .map(([status, count]) => ({ status, count }))
+    .sort((a, b) => b.count - a.count);
+  const maxStatus = Math.max(1, ...statusBars.map((s) => s.count));
+
+  const maxLoad = Math.max(1, ...load.map((person) => Math.max(person.points, person.capacity)));
+
+  root.innerHTML = `
+    <div class="view-head">
+      <div>
+        <h1 class="view-title">${escapeHtml(t('ops.title'))}</h1>
+        <p class="view-sub">${escapeHtml(state.board?.project?.name || state.projectKey || '')} · ${escapeHtml(day)}</p>
+      </div>
+      <div class="view-head-actions">
+        <button class="btn btn--ghost btn-sm" id="btn-ai-summary">${escapeHtml(t('ops.analyze'))}</button>
+        <button class="btn btn--primary btn-sm" id="btn-resumen-issue">${escapeHtml(t('action.newIssue'))}</button>
+      </div>
+    </div>
+
+    <div class="kpi-strip">
+      ${kpiCard({ label: t('ops.kpi.open'), value: summary.open, foot: `${summary.critical} ${t('ops.kpi.critical')}`, tone: 'kpi--accent' })}
+      ${kpiCard({ label: t('ops.kpi.inProgress'), value: summary.inProgress, foot: t('ops.kpi.inProgressFoot'), tone: 'kpi--info' })}
+      ${kpiCard({ label: t('ops.kpi.blocked'), value: summary.blocked, foot: t('ops.kpi.blockedFoot'), tone: summary.blocked ? 'kpi--danger' : '' })}
+      ${kpiCard({ label: t('ops.kpi.overdue'), value: summary.overdue, foot: t('ops.kpi.overdueFoot'), tone: summary.overdue ? 'kpi--danger' : '', footTone: summary.overdue ? 'is-danger' : '' })}
+      ${kpiCard({ label: t('ops.kpi.cycle'), value: `${summary.cycleDays}d`, foot: t('ops.kpi.cycleFoot'), tone: 'kpi--success' })}
+      ${kpiCard({ label: t('ops.kpi.throughput'), value: summary.throughput, foot: t('ops.kpi.throughputFoot'), tone: 'kpi--success', footTone: 'is-success' })}
+    </div>
+
+    <div class="ops-grid">
+      <section class="panel ops-col-8">
+        <h3>${escapeHtml(t('ops.sprintHealth'))}
+          <span class="panel-note"><span class="verdict ${risk.level}">${escapeHtml(verdictLabel)}</span></span>
+        </h3>
+        ${sprint ? sparkBurndown(burn) : `<p class="empty">${escapeHtml(t('ops.noSprint'))}</p>`}
+        <div class="stat-row"><span>${escapeHtml(t('ops.remaining'))}</span><strong>${risk.remainingPoints} pts</strong></div>
+        <div class="stat-row"><span>${escapeHtml(t('ops.daysLeft'))}</span><strong>${risk.daysLeft} ${escapeHtml(t('ops.days'))}</strong></div>
+        <div class="stat-row"><span>${escapeHtml(t('ops.velocity'))}</span><strong>${risk.velocity} pts/${escapeHtml(t('ops.day'))}</strong></div>
+        <div class="stat-row"><span>${escapeHtml(t('ops.sprint'))}</span><strong>${escapeHtml(sprint?.name || '—')}</strong></div>
+      </section>
+
+      <section class="ai-panel ops-col-4">
+        <div class="ai-head">
+          <span class="ai-mark">IA</span>
+          <span class="ai-title">${escapeHtml(t('ops.aiTitle'))}</span>
+          <span class="ai-state" id="ai-state">${escapeHtml(state.meta?.ai?.available ? t('ops.aiReady') : t('ops.aiOffline'))}</span>
+        </div>
+        <p class="ai-summary${state.meta?.ai?.available ? ' is-pending' : ''}" id="ai-summary">${escapeHtml(t('ops.aiHint'))}</p>
+        ${
+          signals.length
+            ? `<div class="ai-langs" style="flex-direction:column;align-items:stretch;gap:6px">
+                ${signals
+                  .slice(0, 3)
+                  .map(
+                    (signal) => `<span class="signal severity-${escapeHtml(signal.severity)} kind-${escapeHtml(signal.kind)}" style="border:0;padding:4px 0">
+                      <span class="signal-mark"></span>
+                      <span class="signal-title" style="font-size:12px">${escapeHtml(signal.title)}</span>
+                    </span>`
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
+      </section>
+
+      <section class="panel ops-col-8">
+        <h3>${escapeHtml(t('ops.throughputTitle'))}
+          <span class="panel-note">${escapeHtml(t('ops.lastDays', { days: 14 }))}</span>
+        </h3>
+        ${sparkBars(throughput)}
+        <div class="spark-legend">
+          <span><i style="background:var(--cyan)"></i>${escapeHtml(t('ops.opened'))}</span>
+          <span><i style="background:var(--lime)"></i>${escapeHtml(t('ops.closed'))}</span>
+        </div>
+      </section>
+
+      <section class="panel ops-col-4">
+        <h3>${escapeHtml(t('ops.byStatus'))}</h3>
+        <div class="dist">
+          ${statusBars
+            .map(
+              (item) => `
+            <div class="dist-row">
+              <span class="dist-dot" style="background:${STATUS_COLOR[item.status]}"></span>
+              <span class="dist-name">${escapeHtml(statusLabel(item.status))}</span>
+              <span class="dist-track"><span class="dist-fill" style="width:${Math.round((item.count / maxStatus) * 100)}%;background:${STATUS_COLOR[item.status]}"></span></span>
+              <span class="dist-num">${item.count}</span>
+            </div>`
+            )
+            .join('')}
+        </div>
+      </section>
+
+      <section class="panel ops-col-6">
+        <h3>${escapeHtml(t('ops.load'))}</h3>
+        <div>
+          ${load
+            .filter((person) => person.assigned > 0)
+            .map(
+              (person) => `
+            <div class="bar-row">
+              <span title="${escapeHtml(person.name)}">${escapeHtml(person.name)}</span>
+              <span class="bar-track"><span class="bar-fill ${person.overloaded ? 'is-rose' : person.ratio > 80 ? 'is-amber' : 'is-lime'}" style="width:${Math.min(100, Math.round((person.points / maxLoad) * 100))}%"></span></span>
+              <span class="bar-value">${person.points}/${person.capacity}</span>
+            </div>`
+            )
+            .join('') || `<p class="empty">${escapeHtml(t('ops.noLoad'))}</p>`}
+        </div>
+      </section>
+
+      <section class="panel ops-col-6">
+        <h3>${escapeHtml(t('ops.aging'))}</h3>
+        <div>
+          ${aging
+            .map(
+              (bucket) => `
+            <div class="bar-row">
+              <span>${escapeHtml(bucket.label)}</span>
+              <span class="bar-track"><span class="bar-fill ${bucket.max <= 2 ? 'is-lime' : bucket.max <= 7 ? 'is-amber' : 'is-rose'}" style="width:${Math.round((bucket.count / Math.max(1, summary.open)) * 100)}%"></span></span>
+              <span class="bar-value">${bucket.count}</span>
+            </div>`
+            )
+            .join('')}
+        </div>
+      </section>
+
+      <section class="panel ops-col-12">
+        <h3>${escapeHtml(t('ops.signals'))}
+          <span class="panel-note">${escapeHtml(t('ops.signalsFoot'))}</span>
+        </h3>
+        ${
+          signals.length
+            ? signals
+                .map(
+                  (signal) => `
+          <div class="signal severity-${escapeHtml(signal.severity)} kind-${escapeHtml(signal.kind)}" data-signal="${escapeHtml(signal.id)}" data-issues="${escapeHtml((signal.issueIds || []).join(','))}">
+            <span class="signal-mark"></span>
+            <span>
+              <span class="signal-title">${escapeHtml(signal.title)}</span>
+              <span class="signal-meta">${escapeHtml((signal.issueIds || []).join(' · '))}</span>
+            </span>
+          </div>`
+                )
+                .join('')
+            : `<p class="empty">${escapeHtml(t('ops.noSignals'))}</p>`
+        }
+      </section>
+    </div>`;
+
+  for (const signal of root.querySelectorAll('.signal[data-issues]')) {
+    const first = (signal.dataset.issues || '').split(',')[0];
+    if (!first) return;
+    signal.addEventListener('click', () => openIssue(first));
+  }
+
+  const summaryButton = $('btn-ai-summary');
+  if (summaryButton) {
+    summaryButton.addEventListener('click', () => requestAiSummary(summaryButton));
+  }
+  const newIssue = $('btn-resumen-issue');
+  if (newIssue) newIssue.addEventListener('click', () => openIssue(null));
+}
+
+/**
+ * Pide al modelo un resumen ejecutivo del estado actual.
+ *
+ * Los ids de destino se pueden cambiar para pintar la respuesta en otro panel.
+ */
+async function requestAiSummary(button, { targetId = 'ai-summary', stateId = 'ai-state' } = {}) {
+  const target = $(targetId);
+  const stateLabel = $(stateId);
+  if (!target) return;
+  target.classList.add('is-pending');
+  target.textContent = t('ops.aiWorking');
+  if (stateLabel) stateLabel.textContent = t('ops.aiWorking');
+  button.disabled = true;
+  try {
+    const data = await api('/api/summary', {
+      method: 'POST',
+      body: { projectKey: state.projectKey, lang: state.lang },
+    });
+    target.classList.remove('is-pending');
+    target.textContent = data.summary || t('ops.aiEmpty');
+    if (stateLabel) stateLabel.textContent = data.provider || t('ops.aiReady');
+  } catch (error) {
+    target.classList.remove('is-pending');
+    target.textContent = error.message;
+    if (stateLabel) stateLabel.textContent = t('ops.aiOffline');
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function renderSidebar() {
@@ -423,23 +738,22 @@ function renderSidebar() {
 }
 
 function syncViewButtons() {
-  for (const button of document.querySelectorAll('.view-btn')) {
-    button.classList.toggle('is-active', button.dataset.view === state.view);
+  for (const button of document.querySelectorAll('.navitem')) {
+    button.classList.toggle('navitem--active', button.dataset.view === state.view);
   }
 }
 
 function issueCard(issue) {
-  const card = el('div', 'card');
+  const card = el('div', 'card issue-card');
   card.draggable = true;
   card.dataset.key = issue.key;
-  const { text } = localized(issue);
   const labels = issue.labels.map((label) => `<span class="label-chip">${escapeHtml(label)}</span>`).join('');
   const avatar = issue.assignee
     ? `<span class="avatar" title="${escapeHtml(issue.assignee.displayName)}">${escapeHtml(initials(issue.assignee.displayName))}</span>`
     : '';
   card.innerHTML = `
-    <div class="card-key">${escapeHtml(issue.key)}${originalBadge(issue)}</div>
-    <div class="card-summary">${escapeHtml(text)}</div>
+    <div class="card-key">${escapeHtml(issue.key)}</div>
+    <div class="card-summary">${escapeHtml(issue.summary)}</div>
     <div class="card-meta">
       <span class="tag type-${escapeHtml(issue.type)}">${escapeHtml(typeLabel(issue.type))}</span>
       <span class="prio prio-${escapeHtml(issue.priority)}">${escapeHtml(priorityLabel(issue.priority))}</span>
@@ -473,8 +787,8 @@ function renderBoard(root) {
         <p class="view-sub">${escapeHtml(board.project.key)} · ${escapeHtml(board.project.description || '')}</p>
       </div>
       <div class="view-head-actions">
-        <button class="btn btn-ghost btn-sm" id="btn-legend">${escapeHtml(t('board.columns'))}</button>
-        <button class="btn btn-primary btn-sm" id="btn-add-board-issue">${escapeHtml(t('action.newIssue'))}</button>
+        <button class="btn btn--ghost btn-sm" id="btn-legend">${escapeHtml(t('board.columns'))}</button>
+        <button class="btn btn--primary btn-sm" id="btn-add-board-issue">${escapeHtml(t('action.newIssue'))}</button>
       </div>
     </div>`;
 
@@ -542,16 +856,16 @@ function renderList(root) {
         <select id="f-status" style="width:auto"></select>
         <select id="f-type" style="width:auto"></select>
         <select id="f-assignee" style="width:auto"></select>
-        <button class="btn btn-primary btn-sm" id="btn-add-list-issue">${escapeHtml(t('action.newIssue'))}</button>
+        <button class="btn btn--primary btn-sm" id="btn-add-list-issue">${escapeHtml(t('action.newIssue'))}</button>
       </div>
     </div>`;
 
   const statusSel = $('f-status');
-  statusSel.innerHTML = `<option value="">${escapeHtml(t('list.allStatuses'))}</option>` + Object.keys(state.meta?.statuses ?? {})
+  statusSel.innerHTML = `<option value="">${escapeHtml(t('list.allStatuses'))}</option>` + (state.meta?.statuses ?? [])
     .map((status) => `<option value="${status}">${escapeHtml(statusLabel(status))}</option>`)
     .join('');
   const typeSel = $('f-type');
-  typeSel.innerHTML = `<option value="">${escapeHtml(t('list.allTypes'))}</option>` + Object.keys(state.meta?.types ?? {})
+  typeSel.innerHTML = `<option value="">${escapeHtml(t('list.allTypes'))}</option>` + (state.meta?.types ?? [])
     .map((type) => `<option value="${type}">${escapeHtml(typeLabel(type))}</option>`)
     .join('');
   const assigneeSel = $('f-assignee');
@@ -575,31 +889,54 @@ function renderList(root) {
 
   const rows = issues
     .map((issue) => {
-      const { text } = localized(issue);
+      const overdue = issue.dueDate && issue.dueDate.slice(0, 10) < today();
       return `
       <tr data-key="${escapeHtml(issue.key)}">
-        <td style="color:var(--ink-3);font-weight:700">${escapeHtml(issue.key)}</td>
-        <td><span class="tag type-${escapeHtml(issue.type)}">${escapeHtml(typeLabel(issue.type))}</span></td>
-        <td>${escapeHtml(text)}${originalBadge(issue)}</td>
-        <td><span class="status-pill">${escapeHtml(statusLabel(issue.status))}</span></td>
+        <td class="cell-key">${escapeHtml(issue.key)}</td>
+        <td class="cell-summary">
+          <span class="tag type-${escapeHtml(issue.type)}">${escapeHtml(typeLabel(issue.type))}</span>
+          ${escapeHtml(issue.summary)}
+          ${(issue.labels || []).length ? ` <span class="label-chip">${escapeHtml(issue.labels.join(' · '))}</span>` : ''}
+        </td>
+        <td><span class="status-pill ${escapeHtml(issue.status)}">${escapeHtml(statusLabel(issue.status))}</span></td>
         <td class="prio prio-${escapeHtml(issue.priority)}">${escapeHtml(priorityLabel(issue.priority))}</td>
-        <td>${escapeHtml(issue.assignee?.displayName || t('none.assignee'))}</td>
+        <td><span class="cell-assignee">${
+          issue.assignee
+            ? `<span class="avatar">${escapeHtml(initials(issue.assignee.displayName))}</span>${escapeHtml(issue.assignee.displayName)}`
+            : `<span style="color:var(--ink-3)">${escapeHtml(t('none.assignee'))}</span>`
+        }</span></td>
         <td>${escapeHtml(issue.sprint?.name || t('none.sprint'))}</td>
+        <td class="cell-date ${overdue ? 'is-overdue' : ''}">${escapeHtml(issue.dueDate ? issue.dueDate.slice(0, 10) : '—')}</td>
       </tr>`;
     })
     .join('');
+
+  const open = issues.filter((issue) => issue.status !== 'done');
+  const blocked = open.filter((issue) => issue.status === 'blocked');
+  const overdue = open.filter((issue) => issue.dueDate && issue.dueDate.slice(0, 10) < today());
+  const strip = `
+    <div class="kpi-strip">
+      ${kpiCard({ label: t('ops.kpi.open'), value: open.length, tone: 'kpi--accent' })}
+      ${kpiCard({ label: t('ops.kpi.blocked'), value: blocked.length, tone: blocked.length ? 'kpi--danger' : '' })}
+      ${kpiCard({ label: t('ops.kpi.overdue'), value: overdue.length, tone: overdue.length ? 'kpi--danger' : '', footTone: overdue.length ? 'is-danger' : '' })}
+      ${kpiCard({ label: t('ops.kpi.done'), value: issues.length - open.length, tone: 'kpi--success' })}
+    </div>`;
 
   const wrap = el('div', 'table-wrap');
   wrap.innerHTML = `
     <table>
       <thead><tr>
-        <th>${escapeHtml(t('table.key'))}</th><th>${escapeHtml(t('table.type'))}</th>
-        <th>${escapeHtml(t('table.summary'))}</th><th>${escapeHtml(t('table.status'))}</th>
-        <th>${escapeHtml(t('table.priority'))}</th><th>${escapeHtml(t('table.assignee'))}</th>
+        <th>${escapeHtml(t('table.key'))}</th>
+        <th>${escapeHtml(t('table.summary'))}</th>
+        <th>${escapeHtml(t('table.status'))}</th>
+        <th>${escapeHtml(t('table.priority'))}</th>
+        <th>${escapeHtml(t('table.assignee'))}</th>
         <th>${escapeHtml(t('table.sprint'))}</th>
+        <th>${escapeHtml(t('table.due'))}</th>
       </tr></thead>
       <tbody>${rows || `<tr><td colspan="7" class="empty">${escapeHtml(t('list.empty'))}</td></tr>`}</tbody>
     </table>`;
+  root.insertAdjacentHTML('beforeend', strip);
   for (const row of wrap.querySelectorAll('tbody tr[data-key]')) {
     row.addEventListener('click', () => openIssue(row.dataset.key));
   }
@@ -645,7 +982,7 @@ function renderSprint(root) {
         <div class="panel" style="margin-top:14px">
           <h3>${escapeHtml(t('sprint.addToSprint'))}</h3>
           <select id="add-to-sprint"></select>
-          <button class="btn btn-ghost btn-block" id="btn-add-to-sprint">${escapeHtml(t('action.add'))}</button>
+          <button class="btn btn--ghost btn-block" id="btn-add-to-sprint">${escapeHtml(t('action.add'))}</button>
         </div>
       </div>
     </div>`;
@@ -659,7 +996,7 @@ function renderSprint(root) {
 
   const actions = $('sprint-actions');
   if (sprint.state !== 'active') {
-    const start = el('button', 'btn btn-primary btn-sm', t('sprint.start'));
+    const start = el('button', 'btn btn--primary btn-sm', t('sprint.start'));
     start.addEventListener('click', async () => {
       try {
         await api(`/api/sprints/${sprint.id}/state`, { method: 'POST', body: { state: 'active' } });
@@ -671,7 +1008,7 @@ function renderSprint(root) {
     });
     actions.appendChild(start);
   } else {
-    const finish = el('button', 'btn btn-primary btn-sm', t('sprint.complete'));
+    const finish = el('button', 'btn btn--primary btn-sm', t('sprint.complete'));
     finish.addEventListener('click', async () => {
       try {
         await api(`/api/sprints/${sprint.id}/state`, { method: 'POST', body: { state: 'completed' } });
@@ -687,7 +1024,7 @@ function renderSprint(root) {
   const select = $('add-to-sprint');
   const candidates = state.issues.filter((issue) => issue.sprint?.id !== sprint.id);
   select.innerHTML = candidates
-    .map((issue) => `<option value="${escapeHtml(issue.key)}">${escapeHtml(issue.key)} · ${escapeHtml(localized(issue).text)}</option>`)
+    .map((issue) => `<option value="${escapeHtml(issue.key)}">${escapeHtml(issue.key)} · ${escapeHtml(issue.summary)}</option>`)
     .join('');
   $('btn-add-to-sprint').addEventListener('click', async () => {
     if (!select.value) return flash(t('list.empty'));
@@ -720,9 +1057,9 @@ function addDays(iso, days) {
 function shortDate(iso, bucket) {
   const date = new Date(`${iso}T00:00:00Z`);
   if (bucket >= 30) {
-    return date.toLocaleDateString({es:'es-ES',en:'en-GB',ro:'ro-RO',hu:'hu-HU'}[state.lang], { month: 'short', year: '2-digit', timeZone: 'UTC' });
+    return date.toLocaleDateString('es-ES', { month: 'short', year: '2-digit', timeZone: 'UTC' });
   }
-  return date.toLocaleDateString({es:'es-ES',en:'en-GB',ro:'ro-RO',hu:'hu-HU'}[state.lang], { day: '2-digit', month: 'short', timeZone: 'UTC' });
+  return date.toLocaleDateString('es-ES', { day: '2-digit', month: 'short', timeZone: 'UTC' });
 }
 
 function renderGantt(root) {
@@ -746,8 +1083,8 @@ function renderGantt(root) {
         <p class="view-sub" id="gantt-sub"></p>
       </div>
       <div class="view-head-actions">
-        <button class="btn btn-ghost btn-sm" id="btn-gantt-legend">${escapeHtml(t('gantt.legend'))}</button>
-        <button class="btn btn-primary btn-sm" id="btn-add-gantt-issue">${escapeHtml(t('action.newIssue'))}</button>
+        <button class="btn btn--ghost btn-sm" id="btn-gantt-legend">${escapeHtml(t('gantt.legend'))}</button>
+        <button class="btn btn--primary btn-sm" id="btn-add-gantt-issue">${escapeHtml(t('action.newIssue'))}</button>
       </div>
     </div>`;
 
@@ -765,7 +1102,9 @@ function renderGantt(root) {
   let rangeEnd = dates[dates.length - 1];
   if (daysBetween(rangeStart, rangeEnd) < 13) rangeEnd = addDays(rangeStart, 13);
   const dayCount = daysBetween(rangeStart, rangeEnd) + 1;
-  const bucket = dayCount <= 70 ? 1 : dayCount <= 420 ? 7 : 30;
+  // Escala legible: por día hasta tres semanas, por semana hasta cinco meses.
+  // Con un día por columna, un trimestre son 90 columnas y no se lee nada.
+  const bucket = dayCount <= 21 ? 1 : dayCount <= 150 ? 7 : 30;
   const columns = Math.ceil(dayCount / bucket);
   const granularity = t(`gantt.scale.${bucket === 1 ? 'day' : bucket === 7 ? 'week' : 'month'}`);
 
@@ -797,7 +1136,7 @@ function renderGantt(root) {
       rows.push({
         kind: 'issue',
         label: issue.key,
-        sub: localized(issue).text,
+        sub: issue.summary,
         start,
         end: issue.dueDate || start,
         status: issue.status,
@@ -860,6 +1199,14 @@ function renderGantt(root) {
   wrap.appendChild(grid);
   root.appendChild(wrap);
 
+  // Abrir el Gantt donde está hoy: es lo que se mira en una revisión.
+  const marker = grid.querySelector('.gantt-today');
+  if (marker) {
+    requestAnimationFrame(() => {
+      wrap.scrollLeft = Math.max(0, marker.offsetLeft - wrap.clientWidth / 3);
+    });
+  }
+
   $('btn-add-gantt-issue').addEventListener('click', () => openIssue(null));
   $('btn-gantt-legend').addEventListener('click', () => flash(t('gantt.hint'), true));
 }
@@ -874,7 +1221,7 @@ function renderBacklog(root) {
         <p class="view-sub">${escapeHtml(t('backlog.count', { count: backlog.length }))}</p>
       </div>
       <div class="view-head-actions">
-        <button class="btn btn-primary btn-sm" id="btn-add-backlog-issue">${escapeHtml(t('action.newIssue'))}</button>
+        <button class="btn btn--primary btn-sm" id="btn-add-backlog-issue">${escapeHtml(t('action.newIssue'))}</button>
       </div>
     </div>`;
   const rows = backlog
@@ -882,7 +1229,7 @@ function renderBacklog(root) {
       <tr data-key="${escapeHtml(issue.key)}">
         <td style="color:var(--ink-3);font-weight:700">${escapeHtml(issue.key)}</td>
         <td><span class="tag type-${escapeHtml(issue.type)}">${escapeHtml(typeLabel(issue.type))}</span></td>
-        <td>${escapeHtml(localized(issue).text)}${originalBadge(issue)}</td>
+        <td>${escapeHtml(issue.summary)}</td>
         <td><span class="status-pill">${escapeHtml(statusLabel(issue.status))}</span></td>
         <td class="prio prio-${escapeHtml(issue.priority)}">${escapeHtml(priorityLabel(issue.priority))}</td>
         <td>${escapeHtml(issue.assignee?.displayName || t('none.assignee'))}</td>
@@ -911,25 +1258,6 @@ function languageOptions(selected) {
   return LANGS.map((lang) => `<option value="${lang.code}" ${lang.code === selected ? 'selected' : ''}>${escapeHtml(lang.label)}</option>`).join('');
 }
 
-function translationsBlock(issue) {
-  const rows = LANGS.map((lang) => {
-    const translation = issue.translations?.[lang.code];
-    const isSource = issue.sourceLang === lang.code;
-    return `
-      <div class="tr-row" data-lang="${lang.code}">
-        <span class="tr-code">${escapeHtml(lang.short)}</span>
-        <span class="tr-text">${escapeHtml(translation?.summary || (isSource ? issue.summary : t('tr.missing')))}</span>
-        <button class="btn btn-ghost btn-sm tr-auto" data-lang="${lang.code}" ${isSource ? 'disabled' : ''}>${escapeHtml(t('tr.auto'))}</button>
-        <button class="btn btn-ghost btn-sm tr-edit" data-lang="${lang.code}">${escapeHtml(t('tr.edit'))}</button>
-      </div>`;
-  }).join('');
-
-  return `
-    <h3 class="section-title">${escapeHtml(t('tr.title'))}</h3>
-    <div id="tr-list">${rows}</div>
-    <div id="tr-editor" hidden></div>`;
-}
-
 async function openIssue(key) {
   const root = $('drawer-root');
   const drawer = $('drawer');
@@ -943,7 +1271,6 @@ async function openIssue(key) {
     return;
   }
 
-  root.dataset.issueKey = key;
   let issue;
   try {
     issue = await api(`/api/issues/${encodeURIComponent(key)}`);
@@ -968,8 +1295,7 @@ async function openIssue(key) {
       <span class="drawer-key">${escapeHtml(issue.key)}</span>
       <button class="icon-btn" id="drawer-close">×</button>
     </div>
-    <h2 class="drawer-title">${escapeHtml(localized(issue).text)}</h2>
-    ${issue.translations?.[state.lang]?.description ? `<div id="translated-description" style="white-space:pre-wrap;margin-bottom:16px">${escapeHtml(issue.translations[state.lang].description)}</div>` : ''}
+    <h2 class="drawer-title">${escapeHtml(issue.summary)}</h2>
     <div class="row2">
       <div>
         <label>${escapeHtml(t('drawer.status'))}</label>
@@ -1008,20 +1334,19 @@ async function openIssue(key) {
     </select>
     <label>${escapeHtml(t('drawer.labels'))}</label>
     <input id="i-labels" value="${escapeHtml(issue.labels.join(', '))}" />
-    <label>${escapeHtml(t('drawer.description'))} · ${escapeHtml(accessText('original'))} (${escapeHtml(langShort(issue.sourceLang))})</label>
+    <label>${escapeHtml(t('drawer.description'))}</label>
     <textarea id="i-description">${escapeHtml(issue.description)}</textarea>
     <label>${escapeHtml(t('drawer.originalLang'))}</label>
     <select id="i-source-lang">${languageOptions(issue.sourceLang)}</select>
     <div class="actions">
-      <button class="btn btn-primary" id="i-save">${escapeHtml(t('action.save'))}</button>
-      <button class="btn btn-danger" id="i-delete">${escapeHtml(t('action.delete'))}</button>
+      <button class="btn btn--primary" id="i-save">${escapeHtml(t('action.save'))}</button>
+      <button class="btn btn--danger" id="i-delete">${escapeHtml(t('action.delete'))}</button>
     </div>
-    ${translationsBlock(issue)}
     <h3 class="section-title">${escapeHtml(t('drawer.comments'))}</h3>
     <div id="i-comments">${comments || `<p class="empty" style="padding:10px 0;font-size:12px">${escapeHtml(t('drawer.noComments'))}</p>`}</div>
     <label>${escapeHtml(t('drawer.newComment'))}</label>
     <textarea id="i-comment-body" style="min-height:64px"></textarea>
-    <button class="btn btn-ghost btn-block" id="i-comment-add">${escapeHtml(t('drawer.addComment'))}</button>`;
+    <button class="btn btn--ghost btn-block" id="i-comment-add">${escapeHtml(t('drawer.addComment'))}</button>`;
 
   drawer.hidden = false;
   backdrop.hidden = false;
@@ -1072,66 +1397,6 @@ async function openIssue(key) {
       flash(error.message);
     }
   });
-
-  bindTranslationActions(issue);
-}
-
-function bindTranslationActions(issue) {
-  for (const button of document.querySelectorAll('#drawer-root .tr-auto')) {
-    button.addEventListener('click', async () => {
-      const lang = button.dataset.lang;
-      button.disabled = true;
-      button.textContent = t('tr.generating');
-      try {
-        await api(`/api/issues/${encodeURIComponent(issue.key)}/translate`, { method: 'POST', body: { lang } });
-        flash(t('tr.saved'), true);
-        await refreshProjectData();
-        openIssue(issue.key);
-      } catch (error) {
-        flash(error.status === 503 ? accessText('translationMissing') : error.message);
-        button.disabled = false;
-        button.textContent = t('tr.auto');
-      }
-    });
-  }
-
-  for (const button of document.querySelectorAll('#drawer-root .tr-edit')) {
-    button.addEventListener('click', () => {
-      const lang = button.dataset.lang;
-      const translation = issue.translations?.[lang] ?? {};
-      const editor = $('tr-editor');
-      editor.hidden = false;
-      editor.innerHTML = `
-        <div class="panel" style="margin:10px 0">
-          <h3>${escapeHtml(LANGS.find((item) => item.code === lang)?.label ?? lang)}</h3>
-          <label>${escapeHtml(t('drawer.summary'))}</label>
-          <input id="tr-summary" value="${escapeHtml(translation.summary ?? '')}" placeholder="${escapeHtml(t('tr.summaryPlaceholder'))}" />
-          <label>${escapeHtml(t('drawer.description'))}</label>
-          <textarea id="tr-description" placeholder="${escapeHtml(t('tr.descriptionPlaceholder'))}">${escapeHtml(translation.description ?? '')}</textarea>
-          <div class="actions">
-            <button class="btn btn-primary btn-sm" id="tr-save">${escapeHtml(t('action.save'))}</button>
-            <button class="btn btn-ghost btn-sm" id="tr-cancel">${escapeHtml(t('action.cancel'))}</button>
-          </div>
-        </div>`;
-      $('tr-cancel').addEventListener('click', () => {
-        editor.hidden = true;
-        editor.innerHTML = '';
-      });
-      $('tr-save').addEventListener('click', async () => {
-        try {
-          await api(`/api/issues/${encodeURIComponent(issue.key)}/translations/${lang}`, {
-            method: 'PUT',
-            body: { summary: $('tr-summary').value, description: $('tr-description').value },
-          });
-          flash(t('tr.saved'), true);
-          await refreshProjectData();
-          openIssue(issue.key);
-        } catch (error) {
-          flash(error.message);
-        }
-      });
-    });
-  }
 }
 
 function issueForm() {
@@ -1178,8 +1443,8 @@ function issueForm() {
     <label>${escapeHtml(t('drawer.description'))}</label>
     <textarea id="n-description"></textarea>
     <div class="actions">
-      <button class="btn btn-primary" id="n-save">${escapeHtml(t('action.save'))}</button>
-      <button class="btn btn-ghost" id="n-cancel">${escapeHtml(t('action.cancel'))}</button>
+      <button class="btn btn--primary" id="n-save">${escapeHtml(t('action.save'))}</button>
+      <button class="btn btn--ghost" id="n-cancel">${escapeHtml(t('action.cancel'))}</button>
     </div>`;
 }
 
@@ -1206,10 +1471,6 @@ function bindIssueForm() {
       flash(t('flash.created', { key: created.key }), true);
       closeDrawer();
       await refreshProjectData();
-      if (created.translationsPending) {
-        flash(t('tr.generating'));
-        awaitTranslations(created.key);
-      }
     } catch (error) {
       flash(error.message);
     }
@@ -1230,14 +1491,20 @@ function openModal(title, fieldsHtml, onSubmit) {
     <form id="modal-form">
       ${fieldsHtml}
       <div class="actions">
-        <button type="submit" class="btn btn-primary">${escapeHtml(t('action.save'))}</button>
-        <button type="button" class="btn btn-ghost" id="modal-cancel">${escapeHtml(t('action.cancel'))}</button>
+        <button type="submit" class="btn btn--primary">${escapeHtml(t('action.save'))}</button>
+        <button type="button" class="btn btn--ghost" id="modal-cancel">${escapeHtml(t('action.cancel'))}</button>
       </div>
     </form>`;
   $('modal-backdrop').hidden = false;
   $('modal-cancel').addEventListener('click', closeModal);
   $('modal-form').addEventListener('submit', async (event) => {
     event.preventDefault();
+    // Un guardado en curso no admite segundos envíos: cada click extra volvería
+    // a lanzar el POST (se han visto sprints duplicados por esto).
+    if (modal.dataset.saving === '1') return;
+    modal.dataset.saving = '1';
+    const submitButtons = modal.querySelectorAll('button[type=submit]');
+    submitButtons.forEach((b) => { b.disabled = true; });
     const data = {};
     for (const field of modal.querySelectorAll('input, select, textarea')) {
       data[field.name] = field.value;
@@ -1247,6 +1514,9 @@ function openModal(title, fieldsHtml, onSubmit) {
       closeModal();
     } catch (error) {
       flash(error.message);
+    } finally {
+      delete modal.dataset.saving;
+      submitButtons.forEach((b) => { b.disabled = false; });
     }
   });
   const first = modal.querySelector('input, select, textarea');
@@ -1259,11 +1529,57 @@ function closeModal() {
 }
 
 /* ── idioma ──────────────────────────────────────────────── */
+/* Contrato de idioma con el portal de Departify.
+   Relay se embebe en app.departify.app y aparece en la barra lateral: el portal
+   es el dueño del idioma. Al cargar llega `?lang=<es|en|ro|hu>`; después el
+   portal anuncia cada cambio por postMessage. Sólo se aceptan mensajes del
+   frame padre y de su origen: nada de "*". Sin portal (uso local) mandan el
+   `?lang=` y la elección guardada. */
+const PORTAL_LOCALE_MESSAGE = 'departify:locale';
+const PORTAL_LOCALE_REQUEST = 'departify:locale-request';
+const PORTAL_LOCALE_VERSION = 1;
+
+function portalOrigin() {
+  try {
+    const ancestor = window.location.ancestorOrigins && window.location.ancestorOrigins[0];
+    if (ancestor && ancestor !== 'null' && PORTAL_ORIGINS.has(ancestor)) return ancestor;
+  } catch {
+    /* navegador sin ancestorOrigins: se usa el origen configurado */
+  }
+  return [...PORTAL_ORIGINS].find((origin) => origin !== Embedded.PRODUCTION_PORTAL_ORIGIN) ?? Embedded.PRODUCTION_PORTAL_ORIGIN;
+}
+
+function langFromSearch(search) {
+  try {
+    const value = new URLSearchParams(search).get('lang');
+    return value && I18N[value] ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function listenToPortalLocale() {
+  const origin = portalOrigin();
+  const parent = window.parent;
+  if (!parent || parent === window) return; /* no está embebido */
+
+  window.addEventListener('message', (event) => {
+    if (event.origin !== origin) return;
+    if (event.source !== parent) return;
+    const data = event.data;
+    if (!data || typeof data !== 'object' || data.type !== PORTAL_LOCALE_MESSAGE) return;
+    if (data.version !== PORTAL_LOCALE_VERSION) return;
+    if (typeof data.locale === 'string' && I18N[data.locale]) setLang(data.locale);
+  });
+
+  /* El portal pudo hablar antes de que este script escuchara. */
+  parent.postMessage({ type: PORTAL_LOCALE_REQUEST, version: PORTAL_LOCALE_VERSION }, origin);
+}
+
 
 function setLang(lang) {
   if (!I18N[lang]) return;
   state.lang = lang;
-  if (window.TasksI18n?.language() !== lang) window.TasksI18n?.set(lang);
   document.documentElement.lang = lang;
   try {
     localStorage.setItem(LANG_STORAGE_KEY, lang);
@@ -1274,7 +1590,6 @@ function setLang(lang) {
   if (select) select.value = lang;
   applyStaticLabels();
   render();
-  if (!$('drawer').hidden && $('drawer-root').dataset.issueKey) openIssue($('drawer-root').dataset.issueKey);
 }
 
 function applyStaticLabels() {
@@ -1283,12 +1598,11 @@ function applyStaticLabels() {
   $('btn-new-project').textContent = t('action.newProject');
   $('btn-new-sprint').textContent = t('action.newSprint');
   $('btn-new-user').textContent = t('action.newMember');
-  $('lang-select').setAttribute('aria-label', accessText('language'));
   $('project-select').setAttribute('aria-label', t('project.label'));
   $('views-title').textContent = t('nav.views');
   $('sprints-title').textContent = t('nav.sprints');
   $('team-title').textContent = t('nav.team');
-  for (const button of document.querySelectorAll('.view-btn')) {
+  for (const button of document.querySelectorAll('.navitem')) {
     button.textContent = t(`nav.${button.dataset.view}`);
   }
 }
@@ -1296,6 +1610,17 @@ function applyStaticLabels() {
 /* ── eventos ─────────────────────────────────────────────── */
 
 function bindStaticEvents() {
+  $('btn-theme')?.addEventListener('click', () => {
+    if (EMBEDDED) return; // el tema lo manda el Portal
+    const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    applyTheme(next, standalonePreset(next));
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      /* modo privado: el tema solo vive en esta sesión */
+    }
+  });
+
   $('project-select').addEventListener('change', async (event) => {
     state.projectKey = event.target.value;
     state.activeSprintId = null;
@@ -1305,14 +1630,13 @@ function bindStaticEvents() {
   });
 
   $('lang-select').addEventListener('change', (event) => setLang(event.target.value));
-  window.addEventListener('tasks-language-change', event => { if (state.lang !== event.detail) setLang(event.detail); });
 
   $('search').addEventListener('input', (event) => {
     state.search = event.target.value;
     render();
   });
 
-  for (const button of document.querySelectorAll('.view-btn')) {
+  for (const button of document.querySelectorAll('.navitem')) {
     button.addEventListener('click', () => {
       state.view = button.dataset.view;
       syncViewButtons();
@@ -1356,7 +1680,6 @@ function bindStaticEvents() {
   });
 
   $('btn-new-user').addEventListener('click', () => {
-    if (window.DepdoitAuth) { location.assign('/admin'); return; }
     openModal(
       t('modal.newMember'),
       `<label>${escapeHtml(t('modal.name'))}</label><input name="displayName" placeholder="${escapeHtml(t('placeholder.person'))}" />
@@ -1382,31 +1705,59 @@ function bindStaticEvents() {
 }
 
 /**
- * Modo embebido (Portal · Operaciones).
+ * Aplica el tema y sincroniza el botón que lo cambia.
  *
- * Oculta el chrome que duplicaría el del Portal (acceso, alta de miembros) y
- * espera la sesión que el host entrega por postMessage. Sin sesión no se
- * inventa nada: se muestra el mismo aviso de error que cualquier fallo real.
+ * Los dos temas son ficheros completos y solo puede estar activo uno: el que
+ * no se usa va con `disabled`, con lo que el navegador ni siquiera aplica sus
+ * reglas. Cambiar de tema es, por tanto, conmutar ese `disabled` (además de la
+ * marca en `<html>`, que usan los tokens de cada tema).
  */
-async function connectEmbedded() {
-  document.documentElement.dataset.embedded = '1';
-  for (const id of ['workspace-access', 'btn-new-user']) {
-    const node = $(id);
-    if (node) node.hidden = true;
+function applyTheme(theme, preference = null) {
+  const root = document.documentElement;
+  // Default White/Black (como el portal): el preset fija también la base clara u oscura.
+  const preset = Embedded.APP_THEME_PRESETS.includes(preference) ? preference : null;
+  const base = preset ? (preset === 'default-white' ? 'light' : 'dark') : theme;
+  root.dataset.theme = base;
+  if (preset) root.dataset.themePreference = preset;
+  else delete root.dataset.themePreference;
+  const dark = $('theme-dark');
+  const light = $('theme-light');
+  if (dark) dark.disabled = base !== 'dark';
+  if (light) light.disabled = base !== 'light';
+  const button = $('btn-theme');
+  if (button) {
+    button.textContent = base === 'light' ? '☀' : '☾';
+    button.title = base === 'light' ? 'Tema oscuro' : 'Tema claro';
   }
-  const initial = window.RelayEmbedded?.readLocale(location.search);
-  if (initial && I18N[initial]) setLang(initial);
-  if (!window.RelayEmbedded) throw new Error(t('auth.title'));
-  const bridge = window.RelayEmbedded.install({
-    onLocale: (locale) => { if (I18N[locale] && locale !== state.lang) setLang(locale); },
-  });
-  embeddedBridge.stop = bridge.stop;
-  const session = await bridge.ready;
-  embeddedOrganizationId = session.organizationId;
+}
+
+/** Fuera del portal, los dos temas de Operations son los Default del portal. */
+function standalonePreset(theme) {
+  return theme === 'light' ? 'default-white' : 'default-black';
 }
 
 async function init() {
   bindStaticEvents();
+
+  // Tema: negro por defecto (como el portal), blanco a un clic.
+  let savedTheme = null;
+  try {
+    savedTheme = localStorage.getItem(THEME_STORAGE_KEY);
+  } catch {
+    savedTheme = null;
+  }
+  if (EMBEDDED) {
+    // El Portal manda: tema de la URL en el primer pintado y, después, por
+    // mensaje en caliente. No se lee ni se guarda la preferencia local.
+    applyTheme(
+      Embedded.themeFromSearch(window.location.search) ?? 'dark',
+      Embedded.themePreferenceFromSearch(window.location.search),
+    );
+    embeddedBridge.requestTheme();
+  } else {
+    const theme = savedTheme === 'light' ? 'light' : 'dark';
+    applyTheme(theme, standalonePreset(theme));
+  }
 
   const langSelect = $('lang-select');
   langSelect.innerHTML = LANGS.map((lang) => `<option value="${lang.code}">${escapeHtml(lang.label)}</option>`).join('');
@@ -1417,26 +1768,56 @@ async function init() {
   } catch {
     saved = null;
   }
-  state.lang = I18N[saved] ? saved : 'es';
+  /* El idioma que el portal puso en la URL manda: el usuario lo eligió una vez. */
+  const fromPortal = langFromSearch(window.location.search);
+  state.lang = fromPortal ?? (I18N[saved] ? saved : 'es');
   langSelect.value = state.lang;
   document.documentElement.lang = state.lang;
   applyStaticLabels();
+  listenToPortalLocale();
 
   try {
-    await loadConfig();
-    if (EMBEDDED) {
-      // Dentro del Portal no hay login propio: la sesión llega del host.
-      await connectEmbedded();
-    } else if (window.DepdoitAuth) {
-      await window.DepdoitAuth.ensure();
-      window.DepdoitAuth.mount();
-    }
+    if (!EMBEDDED) await loadConfig();
     state.meta = await api('/api/meta');
     const notice = $('notice');
-    if (notice) { notice.hidden = Boolean(state.meta.translation.available); notice.textContent = accessText('translationMissing'); }
+    if (notice) {
+      const available = state.meta.ai?.available;
+      const shared = !EMBEDDED && Boolean(window.RELAY_CONFIG?.supabaseUrl);
+      notice.innerHTML = `<span>${escapeHtml(available ? t('notice.aiOn') : t('notice.aiOff'))}</span>`;
+      notice.className = available ? 'notice notice-ok' : 'notice';
+      notice.hidden = false;
+      const dismiss = document.createElement('button');
+      dismiss.className = 'notice-close';
+      dismiss.type = 'button';
+      dismiss.textContent = '×';
+      dismiss.title = 'Cerrar';
+      dismiss.addEventListener('click', () => {
+        notice.hidden = true;
+      });
+      notice.append(dismiss);
+      if (shared) {
+        const sso = el('div', 'notice notice-ok');
+        sso.style.margin = '8px 20px 0';
+        sso.textContent = t('notice.ssoShared');
+        notice.after(sso);
+      }
+    }
+    const deepLink = Embedded.readDeepLink(window.location.search);
+    if (deepLink.project) state.projectKey = deepLink.project;
+    if (deepLink.view) state.view = deepLink.view;
+    syncViewButtons();
     await refreshProjects();
+    if (deepLink.issue && state.projects.some((project) => deepLink.issue.startsWith(`${project.key}-`))) {
+      await openIssue(deepLink.issue).catch((error) => flash(error.message));
+    }
   } catch (error) {
-    $('view-root').innerHTML = `<div class="empty"><p>${escapeHtml(error.message)}</p><a href="/admin">${escapeHtml(accessText('teamInvites'))}</a> · <button class="btn" onclick="location.reload()">${escapeHtml(accessText('retry'))}</button> · <button class="btn" onclick="window.DepdoitAPI?.signOut();location.reload()">${escapeHtml(accessText('changeAccount'))}</button></div>`;
+    $('view-root').innerHTML = `<div class="empty"><p>${escapeHtml(error.message)}</p></div>`;
+    // Sesión no entregada (embebido): el Portal puede seguir tardando (red lenta,
+    // pestaña dormida). Reintentar el arranque entero unas veces antes de rendirse.
+    if (EMBEDDED && error.status === 401) {
+      const attempts = Number((window.__sessionRetries = (window.__sessionRetries || 0) + 1));
+      if (attempts <= 5) setTimeout(init, 2500 * attempts);
+    }
   }
 }
 

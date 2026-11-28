@@ -1,0 +1,59 @@
+/* ============================================================
+   Operations · Departify — capa de tokens de la aplicación
+   ------------------------------------------------------------
+   Arriba NO hay paleta: la paleta vive en los dos ficheros de
+   tema que facilitatingdepartify (theme-dark.css y theme-light.css),
+   que son la fuente de verdad del diseño y se aplican enteros.
+
+   Este fichero solo traduce los nombres que usa el layout de la
+   aplicación a los tokens del tema activo. Así el layout no
+   duplica ni un solo valor de color.
+
+   Tema oscuro  → theme-dark.css   (tokens en :root)
+   Tema claro   → theme-light.css  (tokens en :root[data-theme="light"])
+   ============================================================ */
+
+:root {
+  /* ---- superficies ---- */
+  /* Ningún alias puede llamarse igual que un token del tema: si coincidiera,
+     el tema (que es la fuente de verdad) dejaría de mandar. Por eso aquí no
+     existen --surface, --surface-raised ni --accent-ink. */
+  --bg: var(--background);
+  --bg-lift: var(--background-elevated);
+  --surface-2: var(--surface-soft);
+
+  /* ---- texto ---- */
+  --ink: var(--foreground);
+  --ink-2: var(--muted-foreground);
+  --ink-3: var(--muted);
+
+  /* ---- líneas ---- */
+  --line: var(--border);
+  --line-strong: var(--border-strong);
+
+  /* ---- acento y estados ---- */
+  --lime: var(--accent);
+  --lime-deep: var(--accent-strong);
+  --green: var(--success);
+  --rose: var(--danger);
+  --amber: var(--warning);
+  --cyan: var(--color-info);
+  --accent-tint: var(--accent-soft);
+  --accent-badge-bg: var(--accent-soft);
+  --accent-badge-border: var(--accent-halo);
+  --field-ring: var(--accent-halo);
+
+  /* ---- superficies de formulario ---- */
+  --input-bg: var(--surface-glass);
+  --btn-hover-bg: var(--surface-soft);
+
+  /* ---- velos ---- */
+  --overlay: rgba(0, 0, 0, 0.68);
+  --topbar-bg: var(--surface-glass);
+  --sidebar-bg: var(--surface-glass);
+
+  /* ---- sombras y radios ---- */
+  --shadow: var(--shadow-elevated);
+  --shadow-accent: var(--accent-halo);
+  --radius: var(--radius-lg);
+}

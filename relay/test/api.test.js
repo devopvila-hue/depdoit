@@ -341,7 +341,7 @@ describe('rutas y errores', () => {
     assert.equal(res.status, 200);
     assert.match(res.headers.get('content-type'), /text\/html/);
     const html = await res.text();
-    assert.match(html, /Relay/);
+    assert.match(html, /Operations/);
   });
 
   it('mantiene ocultos los overlays con la regla [hidden]', async () => {
